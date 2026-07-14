@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import threading
 
@@ -29,7 +30,13 @@ from PySide6.QtWidgets import (
 
 from gemini_client import GEMINI_WS_PATH
 from i18n import tr
-from settings import DEFAULT_API_BASE, DEFAULT_GEMINI_MODEL, LANGUAGES, AppSettings
+from settings import (
+    DEFAULT_API_BASE,
+    DEFAULT_GEMINI_MODEL,
+    LANGUAGES,
+    AppSettings,
+    normalize_api_base,
+)
 from theme import (
     ACCENT,
     ACCENT_BRIGHT as ACCENT_HOVER,
@@ -203,10 +210,12 @@ QScrollArea > QWidget > QWidget {{
 }}
 """
 
+WEBSOCKETS_SUPPORTS_PROXY = "proxy" in inspect.signature(websockets.connect).parameters
+
 
 def _build_ws_url(api_base: str, api_key: str) -> str:
     """Mirror GeminiClient._build_ws_url for the connection test."""
-    base = (api_base or DEFAULT_API_BASE).rstrip("/")
+    base = normalize_api_base(api_base)
     if base.startswith("https://"):
         ws = "wss://" + base[len("https://"):]
     elif base.startswith("http://"):
@@ -236,12 +245,14 @@ async def _do_test_connection(api_key: str, api_base: str, model: str) -> tuple[
             "slidingWindow": {"targetTokens": "0"},
         },
     }
-    async with websockets.connect(
-        url,
-        max_size=2 ** 22,
-        open_timeout=8,
-        close_timeout=2,
-    ) as ws_conn:
+    connect_kwargs = {
+        "max_size": 2 ** 22,
+        "open_timeout": 8,
+        "close_timeout": 2,
+    }
+    if WEBSOCKETS_SUPPORTS_PROXY:
+        connect_kwargs["proxy"] = True
+    async with websockets.connect(url, **connect_kwargs) as ws_conn:
         await ws_conn.send(json.dumps({"setup": setup}))
         try:
             raw = await asyncio.wait_for(ws_conn.recv(), timeout=8)
@@ -406,6 +417,19 @@ class SettingsDialog(QDialog):
         self.show_original_check = QCheckBox(tr("settings.show_original"))
         self.show_original_check.setChecked(settings.show_original)
         app_form.addRow("", self.show_original_check)
+
+        self.show_latest_check = QCheckBox(tr("settings.show_latest_sentences"))
+        self.show_latest_check.setChecked(settings.show_latest_sentences)
+        app_form.addRow("", self.show_latest_check)
+        self.latest_count_combo = QComboBox()
+        for n in range(1, 11):
+            self.latest_count_combo.addItem(str(n), n)
+        idx = self.latest_count_combo.findData(settings.latest_sentence_count)
+        if idx >= 0:
+            self.latest_count_combo.setCurrentIndex(idx)
+        self.latest_count_combo.setEnabled(settings.show_latest_sentences)
+        self.show_latest_check.toggled.connect(self.latest_count_combo.setEnabled)
+        app_form.addRow(tr("settings.latest_sentence_count"), self.latest_count_combo)
         content.addWidget(app_card)
 
         # ---------- Advanced card ----------
@@ -532,7 +556,7 @@ class SettingsDialog(QDialog):
     def apply_to(self, settings: AppSettings) -> None:
         settings.api_key = self.api_key_edit.text().strip()
         # Empty api_base → use official Google endpoint (handled by client).
-        settings.api_base = self.api_base_edit.text().strip() or DEFAULT_API_BASE
+        settings.api_base = normalize_api_base(self.api_base_edit.text())
         settings.target_language = self.lang_combo.currentData() or "zh-CN"
         settings.audio_source = self.source_combo.currentData() or "system"
         settings.font_size = self.font_slider.value()
@@ -541,4 +565,6 @@ class SettingsDialog(QDialog):
         settings.echo_target_language = self.echo_check.isChecked()
         settings.system_prompt = self.prompt_edit.toPlainText().strip()
         settings.show_original = self.show_original_check.isChecked()
+        settings.show_latest_sentences = self.show_latest_check.isChecked()
+        settings.latest_sentence_count = self.latest_count_combo.currentData() or 1
         settings.gemini_model = self.model_edit.text().strip() or DEFAULT_GEMINI_MODEL

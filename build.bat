@@ -64,6 +64,7 @@ pyinstaller --noconsole --onefile --noupx --name gemini-live-translate ^
   --collect-all pyaudiowpatch ^
   --collect-all numpy ^
   --collect-all scipy ^
+  --collect-all python_socks ^
   --hidden-import scipy.special._cdflib ^
   --exclude-module PySide6.QtSql ^
   --exclude-module PySide6.QtQml ^

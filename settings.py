@@ -34,10 +34,18 @@ DEFAULT_API_BASE = "https://generativelanguage.googleapis.com"
 DEFAULT_GEMINI_MODEL = "models/gemini-3.5-live-translate-preview"
 
 
+def normalize_api_base(value: str) -> str:
+    """Accept a pasted official REST URL, but keep only the Live API base."""
+    base = (value or DEFAULT_API_BASE).strip().rstrip("/")
+    if base.startswith(f"{DEFAULT_API_BASE}/v1beta/"):
+        return DEFAULT_API_BASE
+    return base or DEFAULT_API_BASE
+
+
 @dataclass
 class AppSettings:
     api_key: str = ""
-    api_base: str = DEFAULT_API_BASE  # override for OpenAI-compatible proxies
+    api_base: str = DEFAULT_API_BASE  # override for Gemini-compatible proxies
     target_language: str = "zh-CN"
     audio_source: str = "system"  # "mic" | "system"
     font_size: int = 16
@@ -46,6 +54,8 @@ class AppSettings:
     playback_volume: float = 0.8  # 0..1
     system_prompt: str = ""
     show_original: bool = False  # show source-language transcript
+    show_latest_sentences: bool = False  # limit HUD text to latest N sentences
+    latest_sentence_count: int = 1  # 1..10 when show_latest_sentences is enabled
     gemini_model: str = DEFAULT_GEMINI_MODEL  # model ID sent in setup
     hud_geometry: str = ""  # base64 of QByteArray from QWidget.saveGeometry()
 
@@ -91,7 +101,9 @@ class AppSettings:
     def _normalize(self) -> None:
         valid_languages = {code for code, _ in LANGUAGES}
         self.api_key = self._coerce_str(self.api_key)
-        self.api_base = self._coerce_str(self.api_base, DEFAULT_API_BASE).strip() or DEFAULT_API_BASE
+        self.api_base = normalize_api_base(
+            self._coerce_str(self.api_base, DEFAULT_API_BASE)
+        )
         self.target_language = self._coerce_str(self.target_language, "zh-CN")
         if self.target_language == "zh":
             self.target_language = "zh-CN"
@@ -106,6 +118,12 @@ class AppSettings:
         self.playback_volume = self._coerce_float(self.playback_volume, 0.8, 0.0, 1.0)
         self.system_prompt = self._coerce_str(self.system_prompt)
         self.show_original = self._coerce_bool(self.show_original, False)
+        self.show_latest_sentences = self._coerce_bool(
+            self.show_latest_sentences, False
+        )
+        self.latest_sentence_count = self._coerce_int(
+            self.latest_sentence_count, 1, 1, 10
+        )
         self.gemini_model = self._coerce_str(self.gemini_model, DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
         self.hud_geometry = self._coerce_str(self.hud_geometry)
 

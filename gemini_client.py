@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import inspect
 import json
 import threading
 import time
@@ -18,7 +19,7 @@ import websockets
 from PySide6.QtCore import QObject, Signal
 
 from i18n import tr
-from settings import DEFAULT_API_BASE, DEFAULT_GEMINI_MODEL
+from settings import DEFAULT_API_BASE, DEFAULT_GEMINI_MODEL, normalize_api_base
 
 # WebSocket path appended to the (scheme-swapped) API base.
 GEMINI_WS_PATH = (
@@ -32,6 +33,7 @@ MAX_PENDING_SENDS = 20
 MAX_SETUP_FAILURES = 3
 # Minimum interval between "audio dropped" status emissions (seconds).
 DROP_WARN_INTERVAL_SEC = 5.0
+WEBSOCKETS_SUPPORTS_PROXY = "proxy" in inspect.signature(websockets.connect).parameters
 
 # Status kinds emitted on the `status` signal. The HUD maps these to colors
 # directly (no string matching on the localized message).
@@ -89,7 +91,7 @@ class GeminiClient(QObject):
         model: str = DEFAULT_GEMINI_MODEL,
     ) -> None:
         self._api_key = api_key.strip()
-        self._api_base = (api_base or DEFAULT_API_BASE).strip()
+        self._api_base = normalize_api_base(api_base)
         self._target_lang = target_lang
         self._system_prompt = system_prompt
         self._echo = echo_target_language
@@ -314,15 +316,17 @@ class GeminiClient(QObject):
         url = self._build_ws_url()
         self._last_error = ""
         self._reconnect_ok = True
+        connect_kwargs = {
+            "max_size": 2 ** 22,
+            "open_timeout": SETUP_TIMEOUT_SEC,
+            "close_timeout": 2.0,
+            "ping_interval": 20,
+            "ping_timeout": 20,
+        }
+        if WEBSOCKETS_SUPPORTS_PROXY:
+            connect_kwargs["proxy"] = True
         try:
-            async with websockets.connect(
-                url,
-                max_size=2 ** 22,
-                open_timeout=SETUP_TIMEOUT_SEC,
-                close_timeout=2.0,
-                ping_interval=20,
-                ping_timeout=20,
-            ) as ws:
+            async with websockets.connect(url, **connect_kwargs) as ws:
                 if not self._is_active(session_id):
                     return
                 with self._state_lock:

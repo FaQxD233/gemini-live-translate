@@ -67,6 +67,7 @@ python -m nuitka ^
   --include-package=numpy ^
   --include-package=scipy ^
   --include-package=websockets ^
+  --include-package=python_socks ^
   --include-package-data=pyaudiowpatch ^
   --nofollow-import-to=PySide6.QtQml ^
   --nofollow-import-to=PySide6.QtQuick ^

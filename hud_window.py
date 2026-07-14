@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import re
 
 from PySide6.QtCore import (
     QEvent,
@@ -75,12 +76,14 @@ from theme import (
 # Older lines scroll out the top automatically.
 OUTPUT_VISIBLE_LINES = 5
 INPUT_VISIBLE_LINES = 3
+MIN_OUTPUT_VISIBLE_LINES = 1
+MIN_INPUT_VISIBLE_LINES = 1
 CONTROL_BAR_HEIGHT = 40  # expanded height; collapses to 0 when not hovering
 RESIZE_GRIP_SIZE = 18  # corner grip hit area
 HUD_IDEAL_MIN_WIDTH = 560
-HUD_COMPACT_MIN_WIDTH = 380
+HUD_COMPACT_MIN_WIDTH = 220
 CAPTION_IDEAL_MIN_WIDTH = 420
-CAPTION_COMPACT_MIN_WIDTH = 280
+CAPTION_COMPACT_MIN_WIDTH = 120
 SCREEN_MARGIN = 24
 
 # Status kind → dot color. Built from theme tokens so palette stays in sync.
@@ -90,6 +93,36 @@ KIND_COLORS["idle"].setAlpha(200)  # dimmer when idle
 # Refresh coalescing interval (ms). Batches multiple transcript ticks that
 # arrive within a single frame into one repaint (P-1).
 REFRESH_THROTTLE_MS = 16
+
+_SENTENCE_END_RE = re.compile(
+    r'(?:[。！？!?…]+|\.(?=\s|$|[”’"）】])|\n+)[\s”’"）】]*'
+)
+
+
+def _latest_sentences(text: str, count: int) -> str:
+    """Return the newest complete or in-progress sentences for compact HUD mode."""
+    text = (text or "").strip()
+    if not text:
+        return ""
+    try:
+        count = int(count)
+    except (TypeError, ValueError):
+        count = 1
+    count = max(1, min(10, count))
+
+    spans: list[tuple[int, int]] = []
+    start = 0
+    for match in _SENTENCE_END_RE.finditer(text):
+        end = match.end()
+        if text[start:end].strip():
+            spans.append((start, end))
+        start = end
+    if text[start:].strip():
+        spans.append((start, len(text)))
+
+    if not spans:
+        return text
+    return text[spans[-count][0]:].strip()
 
 
 class _TransparentSizeGrip(QSizeGrip):
@@ -325,7 +358,7 @@ class HUDWindow(QWidget):
         ctrl = QHBoxLayout(self.control_bar)
         ctrl.setContentsMargins(0, 6, 0, 0)
         ctrl.setSpacing(8)
-        self.toggle_btn = QPushButton(tr("hud.pause"))
+        self.toggle_btn = QPushButton(tr("hud.start"))
         self.toggle_btn.setObjectName("primaryBtn")
         self.toggle_btn.setCursor(Qt.PointingHandCursor)
         self.toggle_btn.clicked.connect(self.toggle_requested.emit)
@@ -420,9 +453,8 @@ class HUDWindow(QWidget):
         edit.setLineWrapMode(QPlainTextEdit.WidgetWidth)
         # Wrap inside CJK runs (no spaces) too, not just at word boundaries.
         edit.setWordWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
-        # Reserve a sane minimum so layout never shrinks the editor below
-        # ~30 CJK chars per line at 16pt.
-        edit.setMinimumWidth(CAPTION_IDEAL_MIN_WIDTH)
+        # Keep a small floor so the HUD can become a compact one-line strip.
+        edit.setMinimumWidth(CAPTION_COMPACT_MIN_WIDTH)
         # Let the surrounding eventFilter handle mouse interaction (drag).
         edit.setAttribute(Qt.WA_TransparentForMouseEvents, False)
         edit.setMouseTracking(False)
@@ -456,9 +488,10 @@ class HUDWindow(QWidget):
         in_f.setBold(False)
         self.input_edit.setFont(in_f)
 
-        # Pin caption heights to N visible lines so older text scrolls out.
-        self._apply_caption_height(self.output_edit, OUTPUT_VISIBLE_LINES)
-        self._apply_caption_height(self.input_edit, INPUT_VISIBLE_LINES)
+        # Keep the user-resizable minimum to one line; the default window
+        # size still shows several lines, and dragging larger reveals more.
+        self._apply_caption_height(self.output_edit, MIN_OUTPUT_VISIBLE_LINES)
+        self._apply_caption_height(self.input_edit, MIN_INPUT_VISIBLE_LINES)
 
         # Status text + drag hint + badge fonts
         st_f = QFont()
@@ -475,7 +508,7 @@ class HUDWindow(QWidget):
         self.input_edit.setVisible(show_orig)
         self.divider.setVisible(show_orig)
 
-        # Set the HUD minimum height so all rows fit without layout
+        # Set the HUD minimum height so the compact one-line layout fits without
         # compression, but never resize the HUD ourselves: this preserves
         # user-driven resizing (dragging any corner). If the current
         # height is below the new minimum, Qt grows the window automatically.
@@ -601,8 +634,8 @@ class HUDWindow(QWidget):
         """Compute the minimum HUD height needed to fit every row without overlap."""
         out_fm = QFontMetrics(self.output_edit.font())
         in_fm = QFontMetrics(self.input_edit.font())
-        out_h = out_fm.lineSpacing() * OUTPUT_VISIBLE_LINES + 14
-        in_h = in_fm.lineSpacing() * INPUT_VISIBLE_LINES + 14
+        out_h = out_fm.lineSpacing() * MIN_OUTPUT_VISIBLE_LINES + 14
+        in_h = in_fm.lineSpacing() * MIN_INPUT_VISIBLE_LINES + 14
         divider_h = 1 if show_original else 0
         in_visible_h = in_h if show_original else 0
         header_h = 22
@@ -618,7 +651,6 @@ class HUDWindow(QWidget):
             + out_h
             + divider_h
             + in_visible_h
-            + CONTROL_BAR_HEIGHT
             + spacing_v
             + 32  # Root layout margins (16px top + 16px bottom)
         )
@@ -759,6 +791,10 @@ class HUDWindow(QWidget):
         out_text = self._out_committed
         if self._out_draft:
             out_text = (out_text + self._out_draft).strip()
+        if getattr(self._settings, "show_latest_sentences", False):
+            out_text = _latest_sentences(
+                out_text, getattr(self._settings, "latest_sentence_count", 1)
+            )
         out_text = out_text if out_text else tr("hud.empty")
         # Only touch the editor when the text actually changed; setPlainText
         # resets the cursor and scrolls, which causes the visible "jitter" on
@@ -770,6 +806,10 @@ class HUDWindow(QWidget):
         in_text = self._in_committed
         if self._in_draft:
             in_text = (in_text + self._in_draft).strip()
+        if getattr(self._settings, "show_latest_sentences", False):
+            in_text = _latest_sentences(
+                in_text, getattr(self._settings, "latest_sentence_count", 1)
+            )
         if self.input_edit.toPlainText() != in_text:
             self.input_edit.setPlainText(in_text)
             self._scroll_to_end(self.input_edit)
