@@ -22,5 +22,8 @@ dist/
 # IDE / OS
 .vscode/
 .idea/
+.agents/
+.claude/
+.omo/
 Thumbs.db
 .DS_Store
