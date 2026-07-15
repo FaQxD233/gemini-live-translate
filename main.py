@@ -37,6 +37,10 @@ from theme import (
     SETTINGS_INPUT_BORDER,
     SETTINGS_TEXT_PRIMARY,
 )
+from wasapi_process_loopback import (
+    ProcessLoopbackUnavailable,
+    get_process_loopback_capability,
+)
 
 # Global QSS supplement: extends DIALOG_QSS with menu + QMessageBox styling so
 # the system tray context menu and warning/error dialogs share the same theme.
@@ -114,7 +118,11 @@ class LiveBuddyApp(QObject):
         self.capture: Optional[AudioCapture] = None
         self.player: Optional[AudioPlayer] = None
         self.is_running = False
+        self._pending_start = False
         self._active_client_session_id: Optional[int] = None
+        self._session_echo_enabled = False
+        self._requires_process_exclusion = False
+        self._echo_unavailable_reason = ""
 
         self.hud = HUDWindow(self.settings)
         self.hud.toggle_requested.connect(self.toggle)
@@ -125,11 +133,13 @@ class LiveBuddyApp(QObject):
         self.client.inputTranscript.connect(self._on_input_transcript)
         self.client.outputTranscript.connect(self._on_output_transcript)
         self.client.audioChunk.connect(self._on_audio_chunk)
+        self.client.playbackInterrupted.connect(self._on_playback_interrupted)
         self.client.status.connect(self._on_client_status)
         # P-6: cumulative dropped-chunk counter → HUD drops indicator.
         self.client.stats.connect(self._on_stats)
         self.client.connected.connect(self._on_connected)
         self.client.disconnected.connect(self._on_disconnected)
+        self.client.sessionFinished.connect(self._on_client_session_finished)
 
     def start(self) -> None:
         if self.is_running:
@@ -143,29 +153,29 @@ class LiveBuddyApp(QObject):
             self.open_settings()
             return
 
-        # audio player (24 kHz Float32)
-        if self.settings.echo_target_language:
-            try:
-                self.player = AudioPlayer(
-                    sample_rate=24000, volume=self.settings.playback_volume
-                )
-                self.player.start()
-            except Exception as e:
-                QMessageBox.warning(
-                    None,
-                    tr("app.playback_error"),
-                    tr("app.playback_error_msg", error=str(e)),
-                )
-                self.player = None
-
         # Audio capture is deferred to _on_connected() so we don't silently
         # drop audio during the WebSocket connection phase.
+
+        echo_enabled = bool(self.settings.echo_target_language)
+        self._requires_process_exclusion = False
+        self._echo_unavailable_reason = ""
+        if echo_enabled and self.settings.audio_source == "system":
+            capability = get_process_loopback_capability()
+            if capability.available:
+                self._requires_process_exclusion = True
+            else:
+                # Keep the rest of the app usable on older Windows. Endpoint
+                # loopback remains available, but translated playback cannot
+                # be made feedback-safe without native process exclusion.
+                echo_enabled = False
+                self._echo_unavailable_reason = capability.reason
+        self._session_echo_enabled = echo_enabled
 
         self.client.configure(
             api_key=self.settings.api_key,
             target_lang=self.settings.target_language,
             system_prompt=self.settings.system_prompt,
-            echo_target_language=self.settings.echo_target_language,
+            echo_target_language=echo_enabled,
             api_base=self.settings.api_base,
             model=self.settings.gemini_model,
         )
@@ -173,6 +183,19 @@ class LiveBuddyApp(QObject):
         if session_id is None:
             self._stop_audio_player()
             self._active_client_session_id = None
+            if self.client.is_stopping():
+                # Keep the desired-running state and start from the worker's
+                # sessionFinished signal. This handles both settings restarts
+                # and a user pressing Start while Stop is still in flight.
+                self._pending_start = True
+                self.is_running = True
+                self.hud.set_drops(0)
+                self.hud.set_running_state(True)
+                self.hud.set_status(
+                    tr("status.waiting_for_stop"), KIND_CONNECTING
+                )
+                return
+            self._pending_start = False
             self.is_running = False
             self.hud.set_running_state(False)
             self.hud.set_status(
@@ -180,21 +203,27 @@ class LiveBuddyApp(QObject):
                 KIND_ERROR,
             )
             return
+        self._pending_start = False
         self._active_client_session_id = session_id
         self.is_running = True
+        self.hud.set_drops(0)
+
         self.hud.set_running_state(True)
         self.hud.set_status(tr("status.connecting"), KIND_CONNECTING)
 
     def stop(self) -> None:
         if not self.is_running:
             return
+        self._pending_start = False
         self.is_running = False
         self._active_client_session_id = None
+        # Cancel the network task first so capture cleanup cannot keep feeding
+        # an old session and the worker can wind down in parallel.
+        self.client.stop()
         if self.capture is not None:
             self.capture.stop()
             self.capture = None
         self._stop_audio_player()
-        self.client.stop()
         self.hud.set_running_state(False)
         self.hud.set_status(tr("status.stopped"), KIND_IDLE)
 
@@ -235,7 +264,9 @@ class LiveBuddyApp(QObject):
                 )
                 if needs_restart:
                     self.stop()
-                    QTimer.singleShot(300, self.start)
+                    # Defer until the modal dialog has completely unwound.
+                    # start() queues itself if the old client is still stopping.
+                    QTimer.singleShot(0, self.start)
         except Exception as e:
             QMessageBox.critical(
                 self.hud,
@@ -274,6 +305,21 @@ class LiveBuddyApp(QObject):
         if self.player is not None:
             self.player.enqueue_pcm16(data)
 
+    def _on_playback_interrupted(self, session_id: int) -> None:
+        if not self._is_current_client_session(session_id):
+            return
+        if self.player is not None:
+            self.player.clear()
+
+    def _on_client_session_finished(self, session_id: int) -> None:
+        # sessionFinished is emitted only after GeminiClient has cleared its
+        # worker reference, so a queued replacement can now start safely.
+        if not self._pending_start or not self.is_running:
+            return
+        self._pending_start = False
+        self.is_running = False
+        self.start()
+
     def _on_connected(self, session_id: int) -> None:
         if not self._is_current_client_session(session_id):
             return
@@ -284,13 +330,46 @@ class LiveBuddyApp(QObject):
         # permanent session end, not during client-side reconnection backoff).
         if self.is_running and self.capture is None:
             try:
-                self.capture = AudioCapture(
+                capture = AudioCapture(
                     source=self.settings.audio_source,
                     on_pcm16_chunk=lambda chunk, sid=session_id: self.client.send_audio(
                         chunk, sid
                     ),
+                    exclude_own_process=self._requires_process_exclusion,
                 )
-                self.capture.start()
+                try:
+                    capture.start()
+                except ProcessLoopbackUnavailable as error:
+                    if not self._requires_process_exclusion:
+                        raise
+                    # The build number and DLL export are only a preflight.
+                    # If real activation fails, continue with ordinary system
+                    # loopback and keep playback off for this session.
+                    self._requires_process_exclusion = False
+                    self._session_echo_enabled = False
+                    self._echo_unavailable_reason = str(error)
+                    capture = AudioCapture(
+                        source="system",
+                        on_pcm16_chunk=lambda chunk, sid=session_id: self.client.send_audio(
+                            chunk, sid
+                        ),
+                    )
+                    capture.start()
+                self.capture = capture
+
+                # Start output only after feedback-safe capture is live. This
+                # prevents even the first translated packet from being caught.
+                if self._session_echo_enabled:
+                    self._start_audio_player()
+                elif self._echo_unavailable_reason:
+                    QMessageBox.warning(
+                        self.hud,
+                        tr("app.playback_unavailable"),
+                        tr(
+                            "app.playback_unavailable_msg",
+                            reason=self._echo_unavailable_reason,
+                        ),
+                    )
             except Exception as e:
                 QMessageBox.critical(
                     self.hud,
@@ -304,10 +383,27 @@ class LiveBuddyApp(QObject):
                 self._stop_audio_player()
                 self.capture = None
                 self.client.stop()
+                self._pending_start = False
                 self.is_running = False
                 self._active_client_session_id = None
                 self.hud.set_running_state(False)
                 self.hud.set_status(tr("status.capture_error"), KIND_ERROR)
+
+    def _start_audio_player(self) -> None:
+        if self.player is not None:
+            return
+        try:
+            self.player = AudioPlayer(
+                sample_rate=24000, volume=self.settings.playback_volume
+            )
+            self.player.start()
+        except Exception as error:
+            QMessageBox.warning(
+                self.hud,
+                tr("app.playback_error"),
+                tr("app.playback_error_msg", error=str(error)),
+            )
+            self.player = None
 
     def _on_disconnected(self, session_id: int, reason: str) -> None:
         if not self._is_current_client_session(session_id):
@@ -318,6 +414,7 @@ class LiveBuddyApp(QObject):
                 self.capture.stop()
                 self.capture = None
             self._stop_audio_player()
+            self._pending_start = False
             self.is_running = False
             self._active_client_session_id = None
             self.hud.set_running_state(False)

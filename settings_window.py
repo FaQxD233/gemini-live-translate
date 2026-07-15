@@ -54,6 +54,7 @@ from theme import (
     SETTINGS_TEXT_PRIMARY,
     SETTINGS_TEXT_SECONDARY,
 )
+from wasapi_process_loopback import get_process_loopback_capability
 
 # Global QSS applied to the dialog so all child widgets share the same theme.
 DIALOG_QSS = f"""
@@ -254,21 +255,29 @@ async def _do_test_connection(api_key: str, api_base: str, model: str) -> tuple[
         connect_kwargs["proxy"] = True
     async with websockets.connect(url, **connect_kwargs) as ws_conn:
         await ws_conn.send(json.dumps({"setup": setup}))
-        try:
-            raw = await asyncio.wait_for(ws_conn.recv(), timeout=8)
-        except asyncio.TimeoutError:
-            return False, "Setup timed out"
-        try:
-            root = json.loads(raw)
-        except Exception:
-            return False, "Invalid response"
-        if isinstance(root, dict):
+        deadline = asyncio.get_running_loop().time() + 8.0
+        while True:
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                return False, "Setup timed out"
+            try:
+                raw = await asyncio.wait_for(ws_conn.recv(), timeout=remaining)
+            except asyncio.TimeoutError:
+                return False, "Setup timed out"
+            try:
+                root = json.loads(raw)
+            except Exception:
+                return False, "Invalid response"
+            if not isinstance(root, dict):
+                continue
             err = root.get("error")
             if isinstance(err, dict):
                 return False, err.get("message", "Unknown error")
             if "setupComplete" in root:
                 return True, "OK"
-        return True, "OK"
+            go_away = root.get("goAway")
+            if isinstance(go_away, dict):
+                return False, go_away.get("reason", "Server asked client to leave")
 
 
 def _run_test(api_key: str, api_base: str, model: str) -> tuple[bool, str]:
@@ -306,6 +315,7 @@ class SettingsDialog(QDialog):
         self.setWindowTitle(tr("settings.title"))
         self.setMinimumWidth(520)
         self._settings = settings
+        self._process_loopback_capability = get_process_loopback_capability()
 
         # UI-7: connection tester (child of dialog → signal delivered on GUI thread)
         self._tester = _ConnectionTester(self)
@@ -397,6 +407,8 @@ class SettingsDialog(QDialog):
         self.echo_check = QCheckBox(tr("settings.echo"))
         self.echo_check.setChecked(settings.echo_target_language)
         audio_form.addRow("", self.echo_check)
+        self.source_combo.currentIndexChanged.connect(self._sync_echo_hint)
+        self._sync_echo_hint()
         content.addWidget(audio_card)
 
         # ---------- Appearance card ----------
@@ -521,6 +533,18 @@ class SettingsDialog(QDialog):
     def _toggle_key_visibility(self, checked: bool) -> None:
         self.api_key_edit.setEchoMode(QLineEdit.Normal if checked else QLineEdit.Password)
         self.show_key_btn.setText(tr("settings.hide") if checked else tr("settings.show"))
+
+    def _sync_echo_hint(self) -> None:
+        uses_system_loopback = self.source_combo.currentData() == "system"
+        native_available = self._process_loopback_capability.available
+        self.echo_check.setEnabled(not uses_system_loopback or native_available)
+        if not uses_system_loopback:
+            tooltip = ""
+        elif native_available:
+            tooltip = tr("settings.echo_system_exclusion")
+        else:
+            tooltip = tr("settings.echo_system_unavailable")
+        self.echo_check.setToolTip(tooltip)
 
     # ---------- UI-7: connection test ----------
 

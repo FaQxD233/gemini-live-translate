@@ -19,5 +19,17 @@ class LatestSentenceSettingsTests(unittest.TestCase):
         self.assertEqual(AppSettings(latest_sentence_count=99).latest_sentence_count, 10)
 
 
+class EchoSafetySettingsTests(unittest.TestCase):
+    def test_system_loopback_keeps_translated_audio_playback_enabled(self):
+        settings = AppSettings(
+            audio_source="system", echo_target_language=True
+        )
+        self.assertTrue(settings.echo_target_language)
+
+    def test_microphone_keeps_translated_audio_playback_enabled(self):
+        settings = AppSettings(audio_source="mic", echo_target_language=True)
+        self.assertTrue(settings.echo_target_language)
+
+
 if __name__ == "__main__":
     unittest.main()

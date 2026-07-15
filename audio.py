@@ -1,8 +1,9 @@
-"""Audio capture (mic / WASAPI loopback) and playback via PyAudioWPatch.
+"""Audio capture and playback backends.
 
 sounddevice 0.5.x removed the `loopback` kwarg from WasapiSettings; PyAudioWPatch
-is a PyAudio fork with first-class WASAPI loopback support, so we use it for
-all audio I/O.
+provides mic, endpoint-loopback, and output streams.  When translated playback
+must be excluded from system capture, ``ProcessLoopbackCapture`` supplies the
+native process-filtered WASAPI input instead.
 """
 from __future__ import annotations
 
@@ -16,8 +17,10 @@ import numpy as np
 import pyaudiowpatch as pyaudio
 
 from pcm_processor import PCM16Chunker, PCM16Downsampler
+from wasapi_process_loopback import ProcessLoopbackCapture
 
-# Gemini Live API expects 16 kHz mono PCM16 input and returns 24 kHz Float32 PCM output.
+# Gemini Live expects 16 kHz mono PCM16 input and returns 24 kHz mono PCM16;
+# AudioPlayer converts returned samples to Float32 for the PyAudio stream.
 GEMINI_INPUT_RATE = 16000
 GEMINI_OUTPUT_RATE = 24000
 CHUNK_SIZE = 3200  # bytes per WebSocket send (matches macOS impl)
@@ -58,13 +61,18 @@ class AudioCapture:
     """Capture audio from microphone or system output (WASAPI loopback)."""
 
     def __init__(
-        self, source: str, on_pcm16_chunk: Callable[[bytes], None]
+        self,
+        source: str,
+        on_pcm16_chunk: Callable[[bytes], None],
+        exclude_own_process: bool = False,
     ) -> None:
         self.source = source  # "mic" | "system"
         self.on_chunk = on_pcm16_chunk
         self.downsampler = PCM16Downsampler(target_rate=GEMINI_INPUT_RATE)
         self.chunker = PCM16Chunker(chunk_size=CHUNK_SIZE, on_chunk=on_pcm16_chunk)
+        self.exclude_own_process = bool(exclude_own_process and source == "system")
         self._stream = None
+        self._process_loopback: Optional[ProcessLoopbackCapture] = None
         self._samplerate = 0
         self._channels = 1
         self._queue: Queue[tuple[bytes, int, int]] = Queue(maxsize=CAPTURE_QUEUE_SIZE)
@@ -75,8 +83,13 @@ class AudioCapture:
         self._dropped_chunks = 0
 
     def start(self) -> None:
-        if self._stream is not None:
+        if self._stream is not None or self._process_loopback is not None:
             return
+
+        if self.exclude_own_process:
+            self._start_process_loopback()
+            return
+
         pa = _get_pyaudio()
 
         if self.source == "system":
@@ -102,9 +115,7 @@ class AudioCapture:
 
         self._samplerate = samplerate
         self._channels = channels
-        self._stop_event.clear()
-        self._worker = threading.Thread(target=self._process_loop, daemon=True)
-        self._worker.start()
+        self._start_worker()
         try:
             self._stream = pa.open(
                 format=pyaudio.paFloat32,
@@ -120,6 +131,26 @@ class AudioCapture:
             self._stop_worker()
             raise
 
+    def _start_process_loopback(self) -> None:
+        self._samplerate = 48000
+        self._channels = 2
+        self._start_worker()
+        capture = ProcessLoopbackCapture(self._on_process_loopback_data)
+        self._process_loopback = capture
+        try:
+            capture.start()
+        except Exception:
+            self._process_loopback = None
+            self._stop_worker()
+            self.downsampler.reset()
+            self.chunker.reset()
+            raise
+
+    def _start_worker(self) -> None:
+        self._stop_event.clear()
+        self._worker = threading.Thread(target=self._process_loop, daemon=True)
+        self._worker.start()
+
     @property
     def dropped_chunks(self) -> int:
         return self._dropped_chunks
@@ -127,23 +158,35 @@ class AudioCapture:
     def _callback(self, in_data: bytes, frame_count: int, time_info, status) -> tuple:
         # Keep the realtime callback light; processing happens on a worker.
         try:
-            item = (bytes(in_data), int(self._samplerate), int(self._channels))
-            try:
-                self._queue.put_nowait(item)
-            except Full:
-                # P-3: count the drop for diagnostics, then make room.
-                self._dropped_chunks += 1
-                try:
-                    self._queue.get_nowait()
-                except Empty:
-                    pass
-                try:
-                    self._queue.put_nowait(item)
-                except Full:
-                    pass
+            self._enqueue_capture_data(
+                bytes(in_data), int(self._samplerate), int(self._channels)
+            )
         except Exception:
             traceback.print_exc()
         return (None, pyaudio.paContinue)
+
+    def _on_process_loopback_data(
+        self, data: bytes, samplerate: int, channels: int
+    ) -> None:
+        self._enqueue_capture_data(data, samplerate, channels)
+
+    def _enqueue_capture_data(
+        self, data: bytes, samplerate: int, channels: int
+    ) -> None:
+        item = (bytes(data), int(samplerate), int(channels))
+        try:
+            self._queue.put_nowait(item)
+        except Full:
+            # P-3: count the drop for diagnostics, then keep the newest audio.
+            self._dropped_chunks += 1
+            try:
+                self._queue.get_nowait()
+            except Empty:
+                pass
+            try:
+                self._queue.put_nowait(item)
+            except Full:
+                pass
 
     def _process_loop(self) -> None:
         while not self._stop_event.is_set() or not self._queue.empty():
@@ -152,18 +195,29 @@ class AudioCapture:
             except Empty:
                 continue
             try:
-                samples = np.frombuffer(data, dtype=np.float32)
-                if channels > 1:
-                    usable = samples.size - (samples.size % channels)
-                    if usable <= 0:
-                        continue
-                    samples = samples[:usable].reshape(-1, channels)
-                pcm16 = self.downsampler.convert(samples, samplerate)
+                pcm16 = self._convert_capture_block(data, samplerate, channels)
                 self.chunker.append(pcm16)
             except Exception:
                 traceback.print_exc()
 
+    def _convert_capture_block(
+        self, data: bytes, samplerate: int, channels: int
+    ) -> bytes:
+        samples = np.frombuffer(data, dtype=np.float32)
+        if channels > 1:
+            usable = samples.size - (samples.size % channels)
+            if usable <= 0:
+                return b""
+            samples = samples[:usable].reshape(-1, channels)
+        return self.downsampler.convert(samples, samplerate)
+
     def stop(self) -> None:
+        if self._process_loopback is not None:
+            try:
+                self._process_loopback.stop()
+            except Exception:
+                pass
+            self._process_loopback = None
         if self._stream is not None:
             try:
                 self._stream.stop_stream()
@@ -171,24 +225,31 @@ class AudioCapture:
             except Exception:
                 pass
             self._stream = None
-        self._stop_worker()
-        self.chunker.reset()
+        worker_stopped = self._stop_worker()
+        # Don't reset state underneath a rare worker that exceeded the join
+        # timeout; that worker owns both objects until it exits.
+        if worker_stopped:
+            self.downsampler.reset()
+            self.chunker.reset()
 
-    def _stop_worker(self) -> None:
+    def _stop_worker(self) -> bool:
         self._stop_event.set()
         worker = self._worker
         if worker is not None and worker is not threading.current_thread():
             worker.join(timeout=1.0)
-        self._worker = None
+        stopped = worker is None or not worker.is_alive()
+        if stopped:
+            self._worker = None
         while True:
             try:
                 self._queue.get_nowait()
             except Empty:
                 break
+        return stopped
 
 
 class AudioPlayer:
-    """Play Float32 audio at 24 kHz mono (Gemini output format)."""
+    """Play Gemini PCM16 through a 24 kHz mono Float32 output stream."""
 
     def __init__(
         self, sample_rate: int = GEMINI_OUTPUT_RATE, volume: float = 0.8
@@ -276,6 +337,12 @@ class AudioPlayer:
         with self._lock:
             self.volume = max(0.0, min(1.0, v))
 
+    def clear(self) -> None:
+        """Discard queued model audio without closing the output stream."""
+        with self._lock:
+            self._buffers.clear()
+            self._buffer_samples = 0
+
     def stop(self) -> None:
         if self._stream is not None:
             try:
@@ -284,6 +351,4 @@ class AudioPlayer:
             except Exception:
                 pass
             self._stream = None
-        with self._lock:
-            self._buffers.clear()
-            self._buffer_samples = 0
+        self.clear()

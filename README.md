@@ -18,6 +18,21 @@
 - 如从源码运行：Python 3.11+
 - 如运行打包版：无需 Python，下载release里的.exe直接运行即可
 
+翻译语音回放与系统音频同时使用时，程序会通过原生 WASAPI
+`PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE` 排除自身声音：
+
+| Windows 版本 | 系统音频 | 麦克风 | 系统音频 + 安全回放 |
+|---|---:|---:|---:|
+| Windows 10 2004（Build 19041）及以上 / Windows 11 | 支持 | 支持 | 启动时尝试原生进程排除 |
+| 更早的 Windows 10 | 支持 | 支持 | 不可用，但程序仍可正常运行 |
+
+这里采用 OBS Studio 的实际兼容门槛（19041），不把微软文档中较保守的
+20348 当成硬限制。版本号只用于快速筛选，最终以 DLL 导出和真实异步激活
+是否成功为准；激活失败时会关闭本次系统音频会话的回放并自动退回普通
+loopback，不会影响程序启动、字幕翻译或麦克风下的回放。
+
+参考：[OBS 的 19041 能力门槛](https://github.com/obsproject/obs-studio/blob/9d38a938318aa32906e3727be30a972a3ecd0d94/plugins/win-wasapi/plugin-main.cpp)、[微软 ApplicationLoopback 示例](https://github.com/microsoft/Windows-classic-samples/tree/main/Samples/ApplicationLoopback)。
+
 ## 从源码运行
 
 ### 1. 准备 Python 环境
@@ -80,6 +95,7 @@ python main.py
 gemini-live-translate/
 ├── main.py              # 入口：QApplication + 托盘 + 信号编排
 ├── audio.py             # WASAPI loopback / 麦克风采集 + 24kHz 播放
+├── wasapi_process_loopback.py # 原生进程排除 loopback（运行时能力探测）
 ├── gemini_client.py     # Gemini Live WebSocket 客户端 (QThread + asyncio)
 ├── hud_window.py        # 浮动 HUD：透明置顶 + 拖动 + 四角缩放 + 字幕
 ├── settings.py          # AppSettings dataclass + JSON 持久化
@@ -96,14 +112,15 @@ gemini-live-translate/
 | 包 | 用途 |
 |----|------|
 | PySide6 | GUI 框架（QApplication / QWidget / 系统托盘） |
-| PyAudioWPatch | 音频采集与播放（带 WASAPI loopback 支持） |
+| PyAudioWPatch | 麦克风、普通 endpoint loopback 与音频播放 |
 | numpy | PCM 数据处理 |
 | scipy | 音频重采样 (`scipy.signal.resample_poly`) |
 | websockets | Gemini Live WebSocket 客户端 |
 
 ## 已知行为
 
-- **WASAPI loopback 静音时不发数据**：选 "system audio" 时如果系统没在播放任何声音，HUD 字幕可能不动。这是 Windows API 的正常行为，开始播放音频后会自动恢复。
+- **普通 WASAPI loopback 静音时不发数据**：关闭翻译回放并选 "system audio" 时，如果系统没在播放任何声音，HUD 字幕可能不动。这是 endpoint loopback 的正常行为，开始播放音频后会自动恢复。
+- **系统音频下的回放不会吞掉原声**：支持原生进程排除时，只排除本程序及其子进程播放的翻译语音；其他程序同时播放的系统声音仍会完整采集，不再使用“回放期间把整段输入静音”的方案。
 - **首次启动 API key 为空**：会话无法启动，需先在 Settings 填入。
 - **修改 API key / 语言 / 音源 / echo 后**：会自动重启会话以应用新配置。
 - **Windows Defender 误报**：PyInstaller onefile 模式偶发被误报；当前构建默认禁用 UPX，如仍误报可加白名单。

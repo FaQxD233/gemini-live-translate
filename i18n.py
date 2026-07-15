@@ -30,6 +30,7 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "status.socket_opened": "Gemini socket opened",
         "status.session_ready": "Gemini session ready",
         "status.reconnecting": "Reconnecting in {secs}s...",
+        "status.waiting_for_stop": "Waiting for the previous session to stop...",
         "status.network_slow": "Network slow — audio being dropped",
         "status.setup_timeout": "Gemini setup timed out (attempt {n}/{total})",
         "status.setup_timeout_final": "Gemini setup timed out repeatedly. Check model name and API key.",
@@ -37,6 +38,7 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "status.gemini_network_error": "Gemini network error: {msg}",
         "status.send_failed": "Send failed: {msg}",
         "status.parse_failed": "Parse failed: {msg}",
+        "status.connection_closed": "Connection closed: {detail}",
         "status.capture_error": "Capture error",
         "status.playback_error": "Playback error",
         "status.disconnected_reason": "Disconnected: {reason}",
@@ -48,6 +50,11 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "app.capture_error_msg": "Could not start audio capture ({source}):\n{error}",
         "app.playback_error": "Playback error",
         "app.playback_error_msg": "Could not open audio output:\n{error}",
+        "app.playback_unavailable": "Safe playback unavailable",
+        "app.playback_unavailable_msg": (
+            "Translated speech playback was disabled for this system-audio "
+            "session, but translation and capture will continue.\n\n{reason}"
+        ),
         "app.settings_error": "Settings error",
         "app.settings_error_msg": "Failed to open settings dialog:\n{error}",
         "app.already_running": "Gemini Live Translate is already running.",
@@ -74,6 +81,15 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "settings.source_mic": "Microphone",
         "settings.playback_volume": "Playback volume",
         "settings.echo": "Echo target-language audio (play translated speech)",
+        "settings.echo_system_exclusion": (
+            "System audio uses native process exclusion, so translated "
+            "playback stays audible but is not captured again."
+        ),
+        "settings.echo_system_unavailable": (
+            "Safe playback with System Audio requires Windows 10 version "
+            "2004 (build 19041) or newer and successful native activation. "
+            "The app and ordinary loopback capture remain available."
+        ),
         "settings.font_size": "Caption font size",
         "settings.bg_opacity": "Background opacity",
         "settings.show_original": "Show original (source-language) transcript",
@@ -109,6 +125,7 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "status.socket_opened": "Gemini 连接已建立",
         "status.session_ready": "Gemini 会话就绪",
         "status.reconnecting": "{secs} 秒后重连…",
+        "status.waiting_for_stop": "正在等待上一个会话结束…",
         "status.network_slow": "网络较慢 — 正在丢弃音频",
         "status.setup_timeout": "Gemini 初始化超时（第 {n}/{total} 次）",
         "status.setup_timeout_final": "Gemini 初始化反复超时，请检查模型名与 API key。",
@@ -116,6 +133,7 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "status.gemini_network_error": "Gemini 网络错误：{msg}",
         "status.send_failed": "发送失败：{msg}",
         "status.parse_failed": "解析失败：{msg}",
+        "status.connection_closed": "连接已关闭：{detail}",
         "status.capture_error": "采集错误",
         "status.playback_error": "播放错误",
         "status.disconnected_reason": "已断开：{reason}",
@@ -127,6 +145,10 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "app.capture_error_msg": "无法启动音频采集（{source}）：\n{error}",
         "app.playback_error": "播放错误",
         "app.playback_error_msg": "无法打开音频输出：\n{error}",
+        "app.playback_unavailable": "安全回放不可用",
+        "app.playback_unavailable_msg": (
+            "本次系统音频会话已关闭翻译语音回放，但翻译和采集会继续运行。\n\n{reason}"
+        ),
         "app.settings_error": "设置错误",
         "app.settings_error_msg": "无法打开设置对话框：\n{error}",
         "app.already_running": "Gemini 实时翻译已在运行。",
@@ -153,6 +175,13 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "settings.source_mic": "麦克风",
         "settings.playback_volume": "回放音量",
         "settings.echo": "回放目标语言音频（朗读翻译结果）",
+        "settings.echo_system_exclusion": (
+            "系统音频会使用原生进程排除：翻译回放仍可听见，但不会被再次采集。"
+        ),
+        "settings.echo_system_unavailable": (
+            "系统音频下的安全回放需要 Windows 10 2004（Build 19041）或更高版本，"
+            "并且原生接口能成功激活；程序和普通 loopback 采集仍可使用。"
+        ),
         "settings.font_size": "字幕字号",
         "settings.bg_opacity": "背景不透明度",
         "settings.show_original": "显示原文（源语言）字幕",

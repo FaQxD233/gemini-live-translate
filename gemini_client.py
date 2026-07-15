@@ -34,6 +34,19 @@ MAX_SETUP_FAILURES = 3
 # Minimum interval between "audio dropped" status emissions (seconds).
 DROP_WARN_INTERVAL_SEC = 5.0
 WEBSOCKETS_SUPPORTS_PROXY = "proxy" in inspect.signature(websockets.connect).parameters
+# A setup handshake alone isn't enough evidence that a connection is healthy.
+# Only reset exponential backoff after the socket has remained usable for a
+# while, otherwise a server that closes immediately after setup is hammered
+# once per second forever.
+RECONNECT_STABLE_SEC = 10.0
+MAX_RECONNECT_DELAY_SEC = 30.0
+
+# RFC 6455 close codes that are reasonable to retry automatically. Unknown
+# application / policy codes are treated as permanent so authentication or
+# protocol failures don't become reconnect storms.
+RECONNECTABLE_CLOSE_CODES = frozenset(
+    {1000, 1001, 1006, 1011, 1012, 1013, 1014}
+)
 
 # Status kinds emitted on the `status` signal. The HUD maps these to colors
 # directly (no string matching on the localized message).
@@ -43,6 +56,35 @@ KIND_CONNECTED = "connected"
 KIND_ERROR = "error"
 KIND_WARNING = "warning"
 KIND_INFO = "info"
+
+
+def _close_details(exc) -> tuple[Optional[int], str]:
+    """Extract a close code/reason across websockets legacy and new APIs."""
+    frame = getattr(exc, "rcvd", None)
+    code = getattr(frame, "code", None)
+    reason = getattr(frame, "reason", "") or ""
+    if code is None:
+        # Compatibility with the legacy protocol used by websockets < 14.
+        code = getattr(exc, "code", None)
+        reason = reason or (getattr(exc, "reason", "") or "")
+    try:
+        code = int(code) if code is not None else None
+    except (TypeError, ValueError):
+        code = None
+    return code, str(reason)
+
+
+def _is_reconnectable_close_code(code: Optional[int]) -> bool:
+    # No received close frame usually means a transient network drop.
+    return code is None or code in RECONNECTABLE_CLOSE_CODES
+
+
+def _should_reset_reconnect_backoff(
+    was_connected: bool, connection_duration: float
+) -> bool:
+    return bool(
+        was_connected and connection_duration >= RECONNECT_STABLE_SEC
+    )
 
 
 class GeminiClient(QObject):
@@ -56,12 +98,17 @@ class GeminiClient(QObject):
     stats = Signal(int, int, int)  # (session_id, pending_sends, total_dropped)
     connected = Signal(int)
     disconnected = Signal(int, str)
+    playbackInterrupted = Signal(int)
+    # Emitted for both user stops and error exits, after the worker reference
+    # has been cleared and a replacement session can safely start.
+    sessionFinished = Signal(int)
 
     def __init__(self) -> None:
         super().__init__()
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._ws: Optional[websockets.WebSocketClientProtocol] = None
         self._thread: Optional[threading.Thread] = None
+        self._main_task: Optional[asyncio.Task] = None
         self._api_key = ""
         self._api_base = DEFAULT_API_BASE
         self._target_lang = "es"
@@ -77,6 +124,7 @@ class GeminiClient(QObject):
         self._consecutive_setup_failures = 0
         self._last_drop_warn = 0.0
         self._last_start_error = ""
+        self._last_connection_duration = 0.0
         # P-6: cumulative count of audio chunks dropped due to network
         # backpressure for this session. Reset on start().
         self._total_dropped = 0
@@ -127,6 +175,7 @@ class GeminiClient(QObject):
             self._pending_sends = 0
             self._consecutive_setup_failures = 0
             self._total_dropped = 0
+            self._last_connection_duration = 0.0
             self._stop_event.clear()
             self._running = True
             self._thread = threading.Thread(
@@ -142,6 +191,15 @@ class GeminiClient(QObject):
         with self._state_lock:
             return self._last_start_error
 
+    def is_stopping(self) -> bool:
+        """Return True while an old worker is winding down."""
+        with self._state_lock:
+            return bool(
+                not self._running
+                and self._thread is not None
+                and self._thread.is_alive()
+            )
+
     def stop(self) -> None:
         with self._state_lock:
             thread = self._thread
@@ -151,9 +209,16 @@ class GeminiClient(QObject):
             self._stop_event.set()
             loop = self._loop
             ws = self._ws
-        if loop and ws:
+            main_task = self._main_task
+        if loop:
             try:
-                asyncio.run_coroutine_threadsafe(self._shutdown(ws), loop)
+                def _request_stop() -> None:
+                    if main_task is not None and not main_task.done():
+                        main_task.cancel()
+                    elif ws is not None:
+                        asyncio.create_task(self._shutdown(ws))
+
+                loop.call_soon_threadsafe(_request_stop)
             except Exception:
                 pass
 
@@ -258,14 +323,28 @@ class GeminiClient(QObject):
         try:
             while self._is_active(session_id):
                 self._was_connected = False
+                task = loop.create_task(self._main(session_id))
+                with self._state_lock:
+                    if self._session_id == session_id:
+                        self._main_task = task
                 try:
-                    loop.run_until_complete(self._main(session_id))
+                    loop.run_until_complete(task)
+                except asyncio.CancelledError:
+                    # stop() cancels the active connect / receive task so a
+                    # replacement session doesn't have to wait for timeouts.
+                    if self._is_active(session_id):
+                        self._last_error = "Gemini session was cancelled"
+                        self._reconnect_ok = False
                 except Exception as e:
                     self.status.emit(
                         session_id, KIND_ERROR, tr("status.gemini_error", msg=str(e))
                     )
                     self._last_error = str(e)
                     self._reconnect_ok = False
+                finally:
+                    with self._state_lock:
+                        if self._main_task is task:
+                            self._main_task = None
 
                 if not self._is_active(session_id):
                     break  # user-initiated stop
@@ -273,8 +352,12 @@ class GeminiClient(QObject):
                 if not getattr(self, "_reconnect_ok", False):
                     break  # non-reconnectable error (e.g. bad API key)
 
-                # Reset backoff after a successful session
-                if getattr(self, "_was_connected", False):
+                # Reset only after a stable connection. A socket that finishes
+                # setup and immediately closes must continue backing off.
+                if _should_reset_reconnect_backoff(
+                    getattr(self, "_was_connected", False),
+                    self._last_connection_duration,
+                ):
                     reconnect_delay = 1.0
 
                 self.status.emit(
@@ -282,12 +365,12 @@ class GeminiClient(QObject):
                     KIND_CONNECTING,
                     tr("status.reconnecting", secs=int(reconnect_delay)),
                 )
-                # Sleep in small increments so user stop is detected quickly
-                slept = 0.0
-                while self._is_active(session_id) and slept < reconnect_delay:
-                    loop.run_until_complete(asyncio.sleep(0.5))
-                    slept += 0.5
-                reconnect_delay = min(reconnect_delay * 2, 30.0)
+                # threading.Event.wait() wakes immediately on stop(), unlike
+                # a fixed asyncio sleep running between connection tasks.
+                self._stop_event.wait(reconnect_delay)
+                reconnect_delay = min(
+                    reconnect_delay * 2, MAX_RECONNECT_DELAY_SEC
+                )
 
             # Emit disconnected only on error exit (not user stop)
             should_emit = False
@@ -302,20 +385,36 @@ class GeminiClient(QObject):
                 reason = getattr(self, "_last_error", "")
                 self.disconnected.emit(session_id, reason)
         finally:
+            pending_tasks = [
+                task for task in asyncio.all_tasks(loop) if not task.done()
+            ]
+            for pending in pending_tasks:
+                pending.cancel()
+            if pending_tasks:
+                loop.run_until_complete(
+                    asyncio.gather(*pending_tasks, return_exceptions=True)
+                )
             loop.close()
+            emit_finished = False
             with self._state_lock:
                 if self._session_id == session_id:
                     self._loop = None
                     self._ws = None
+                    self._main_task = None
                     self._send_generation += 1
                     self._pending_sends = 0
                     if self._thread is threading.current_thread():
                         self._thread = None
+                    emit_finished = True
+            if emit_finished:
+                self.sessionFinished.emit(session_id)
 
     async def _main(self, session_id: int) -> None:
         url = self._build_ws_url()
         self._last_error = ""
         self._reconnect_ok = True
+        self._last_connection_duration = 0.0
+        connected_at: Optional[float] = None
         connect_kwargs = {
             "max_size": 2 ** 22,
             "open_timeout": SETUP_TIMEOUT_SEC,
@@ -375,16 +474,27 @@ class GeminiClient(QObject):
                 )
                 self.connected.emit(session_id)
                 self._was_connected = True
+                connected_at = time.monotonic()
 
                 async for raw in ws:
                     await self._handle_message(session_id, raw)
                     if not self._is_active(session_id):
                         break
-        except websockets.ConnectionClosed:
-            # Clean disconnect — no extra reason to surface; main.py shows a
-            # plain "Disconnected" via tr("status.disconnected").
-            self._last_error = ""
-            self._reconnect_ok = True
+        except websockets.ConnectionClosed as e:
+            code, reason = _close_details(e)
+            self._reconnect_ok = _is_reconnectable_close_code(code)
+            if self._reconnect_ok:
+                self._last_error = ""
+            else:
+                detail = f"WebSocket close code {code}"
+                if reason:
+                    detail += f": {reason}"
+                self._last_error = detail
+                self.status.emit(
+                    session_id,
+                    KIND_ERROR,
+                    tr("status.connection_closed", detail=detail),
+                )
         except OSError as e:
             # Network errors (DNS failure, connection refused, host unreachable,
             # etc.) are potentially transient — allow reconnection with backoff.
@@ -400,6 +510,10 @@ class GeminiClient(QObject):
             self._last_error = str(e)
             self._reconnect_ok = False
         finally:
+            if connected_at is not None:
+                self._last_connection_duration = max(
+                    0.0, time.monotonic() - connected_at
+                )
             with self._state_lock:
                 if self._session_id == session_id:
                     self._ws = None
@@ -468,6 +582,10 @@ class GeminiClient(QObject):
         if not isinstance(content, dict):
             return
 
+        interrupted = content.get("interrupted") is True
+        if interrupted:
+            self.playbackInterrupted.emit(session_id)
+
         it = content.get("inputTranscription")
         if isinstance(it, dict) and it.get("text"):
             self.inputTranscript.emit(session_id, it["text"])
@@ -475,6 +593,12 @@ class GeminiClient(QObject):
         ot = content.get("outputTranscription")
         if isinstance(ot, dict) and ot.get("text"):
             self.outputTranscript.emit(session_id, ot["text"])
+
+        # An interrupted model turn is no longer valid for playback. Ignore
+        # any stale parts bundled into the same server message after asking
+        # the UI to clear audio that was already queued.
+        if interrupted:
+            return
 
         model_turn = content.get("modelTurn")
         if isinstance(model_turn, dict):
