@@ -121,6 +121,9 @@ gemini-live-translate/
 
 - **普通 WASAPI loopback 静音时不发数据**：关闭翻译回放并选 "system audio" 时，如果系统没在播放任何声音，HUD 字幕可能不动。这是 endpoint loopback 的正常行为，开始播放音频后会自动恢复。
 - **系统音频下的回放不会吞掉原声**：支持原生进程排除时，只排除本程序及其子进程播放的翻译语音；其他程序同时播放的系统声音仍会完整采集，不再使用“回放期间把整段输入静音”的方案。
+- **模型选择**：Settings → 高级 → 模型 ID 是可编辑下拉框，预置 `models/gemini-4-live-translate`（默认）和 `models/gemini-3.5-live-translate-preview`，也可直接输入其他模型 ID。只有 Live Translate 模型支持 `translationConfig`。
+- **连接轮换自动续接**：服务器在连接寿命到期前发送 `goAway`，程序立即重连，并用 `sessionResumption` handle 续接会话上下文；连接运行超过 60 秒后被关闭也会自动重连。
+- **静音保活**：普通 loopback 静音时不发数据，程序在 10 秒无输入后发送 100 ms 静音，避免服务器约 120 秒无输入后断开。
 - **首次启动 API key 为空**：会话无法启动，需先在 Settings 填入。
 - **修改 API key / 语言 / 音源 / echo 后**：会自动重启会话以应用新配置。
 - **Windows Defender 误报**：PyInstaller onefile 模式偶发被误报；当前构建默认禁用 UPX，如仍误报可加白名单。

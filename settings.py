@@ -31,7 +31,14 @@ LANGUAGES = [
 
 
 DEFAULT_API_BASE = "https://generativelanguage.googleapis.com"
-DEFAULT_GEMINI_MODEL = "models/gemini-3.5-live-translate-preview"
+DEFAULT_GEMINI_MODEL = "models/gemini-4-live-translate"
+# Live Translate models offered in the settings dropdown (newest first). The
+# combo box stays editable, so any other model ID can still be typed in.
+# Only Live Translate models accept generationConfig.translationConfig.
+KNOWN_TRANSLATE_MODELS = (
+    "models/gemini-4-live-translate",
+    "models/gemini-3.5-live-translate-preview",
+)
 
 
 def normalize_api_base(value: str) -> str:

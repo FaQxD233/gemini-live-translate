@@ -28,11 +28,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from gemini_client import GEMINI_WS_PATH
+from gemini_client import GEMINI_WS_PATH, build_setup
 from i18n import tr
 from settings import (
     DEFAULT_API_BASE,
     DEFAULT_GEMINI_MODEL,
+    KNOWN_TRANSLATE_MODELS,
     LANGUAGES,
     AppSettings,
     normalize_api_base,
@@ -230,22 +231,9 @@ async def _do_test_connection(api_key: str, api_base: str, model: str) -> tuple[
     """Open a one-shot Gemini Live setup handshake and report whether it
     succeeded. Runs inside the worker thread's event loop."""
     url = _build_ws_url(api_base, api_key)
-    setup = {
-        "model": model or DEFAULT_GEMINI_MODEL,
-        "generationConfig": {
-            "responseModalities": ["AUDIO"],
-            "translationConfig": {
-                "targetLanguageCode": "en",
-                "echoTargetLanguage": False,
-            },
-        },
-        "inputAudioTranscription": {},
-        "outputAudioTranscription": {},
-        "contextWindowCompression": {
-            "triggerTokens": "0",
-            "slidingWindow": {"targetTokens": "0"},
-        },
-    }
+    # Same payload builder as the live session, so a passing test means the
+    # real setup is accepted too.
+    setup = build_setup(model or DEFAULT_GEMINI_MODEL, "en", False)
     connect_kwargs = {
         "max_size": 2 ** 22,
         "open_timeout": 8,
@@ -447,9 +435,15 @@ class SettingsDialog(QDialog):
         # ---------- Advanced card ----------
         content.addWidget(self._section_title(tr("settings.section.advanced")))
         adv_card, adv_form = self._make_card()
-        self.model_edit = QLineEdit(settings.gemini_model)
-        self.model_edit.setPlaceholderText(DEFAULT_GEMINI_MODEL)
-        adv_form.addRow(tr("settings.model_id"), self.model_edit)
+        # Editable: pick a known Live Translate model or type any model ID.
+        self.model_combo = QComboBox()
+        self.model_combo.setEditable(True)
+        self.model_combo.setInsertPolicy(QComboBox.NoInsert)
+        self.model_combo.addItems(list(KNOWN_TRANSLATE_MODELS))
+        self.model_combo.setCurrentText(settings.gemini_model)
+        self.model_combo.lineEdit().setPlaceholderText(DEFAULT_GEMINI_MODEL)
+        self.model_combo.setToolTip(tr("settings.model_hint"))
+        adv_form.addRow(tr("settings.model_id"), self.model_combo)
         self.prompt_edit = QTextEdit()
         self.prompt_edit.setPlainText(settings.system_prompt)
         self.prompt_edit.setMaximumHeight(90)
@@ -554,7 +548,7 @@ class SettingsDialog(QDialog):
             self._show_test_result(False, "API key is empty")
             return
         api_base = self.api_base_edit.text().strip() or DEFAULT_API_BASE
-        model = self.model_edit.text().strip() or DEFAULT_GEMINI_MODEL
+        model = self._model_id()
         self.test_btn.setEnabled(False)
         self.test_btn.setText(tr("settings.testing"))
         self.test_result_label.setText("")
@@ -591,4 +585,7 @@ class SettingsDialog(QDialog):
         settings.show_original = self.show_original_check.isChecked()
         settings.show_latest_sentences = self.show_latest_check.isChecked()
         settings.latest_sentence_count = self.latest_count_combo.currentData() or 1
-        settings.gemini_model = self.model_edit.text().strip() or DEFAULT_GEMINI_MODEL
+        settings.gemini_model = self._model_id()
+
+    def _model_id(self) -> str:
+        return self.model_combo.currentText().strip() or DEFAULT_GEMINI_MODEL

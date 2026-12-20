@@ -40,6 +40,17 @@ WEBSOCKETS_SUPPORTS_PROXY = "proxy" in inspect.signature(websockets.connect).par
 # once per second forever.
 RECONNECT_STABLE_SEC = 10.0
 MAX_RECONNECT_DELAY_SEC = 30.0
+# A close that arrives after the session has run this long is treated as a
+# server-side lifetime limit (connection rotation, inactivity timeout), not as
+# a configuration error, so it is retried whatever the close code. A config
+# error then surfaces on the next setup and stops the loop as before.
+LONG_LIVED_CONNECTION_SEC = 60.0
+# Endpoint loopback delivers no data while the system is silent, and the Live
+# API closes a session that receives no client input for about 120 s. Send a
+# short block of silence after this many idle seconds to keep it alive.
+KEEPALIVE_IDLE_SEC = 10.0
+KEEPALIVE_SILENCE = b"\x00" * 3200  # 100 ms of 16 kHz mono PCM16
+AUDIO_MIME_TYPE = "audio/pcm;rate=16000"
 
 # RFC 6455 close codes that are reasonable to retry automatically. Unknown
 # application / policy codes are treated as permanent so authentication or
@@ -87,6 +98,72 @@ def _should_reset_reconnect_backoff(
     )
 
 
+def _should_reconnect_after_close(
+    code: Optional[int], go_away: bool, connection_duration: Optional[float]
+) -> bool:
+    """Decide whether a closed connection should be reopened automatically.
+
+    connection_duration is None when the close came before setupComplete.
+    """
+    if go_away:
+        return True
+    if (
+        connection_duration is not None
+        and connection_duration >= LONG_LIVED_CONNECTION_SEC
+    ):
+        return True
+    return _is_reconnectable_close_code(code)
+
+
+def build_audio_message(pcm16_bytes: bytes) -> str:
+    return json.dumps(
+        {
+            "realtimeInput": {
+                "audio": {
+                    "data": base64.b64encode(pcm16_bytes).decode("ascii"),
+                    "mimeType": AUDIO_MIME_TYPE,
+                }
+            }
+        }
+    )
+
+
+def build_setup(
+    model: str,
+    target_lang: str,
+    echo_target_language: bool,
+    system_prompt: str = "",
+    resumption_handle: Optional[str] = None,
+) -> dict:
+    """Build the BidiGenerateContentSetup payload (shared with the settings
+    dialog's connection test so both always send the same setup)."""
+    setup: dict = {
+        "model": model or DEFAULT_GEMINI_MODEL,
+        "generationConfig": {
+            "responseModalities": ["AUDIO"],
+            "translationConfig": {
+                "targetLanguageCode": target_lang,
+                "echoTargetLanguage": bool(echo_target_language),
+            },
+        },
+        "inputAudioTranscription": {},
+        "outputAudioTranscription": {},
+        # Server defaults: triggerTokens = 80% of the context window,
+        # targetTokens = triggerTokens / 2. Explicit "0" values are now
+        # rejected with close 1007 "trigger_tokens must be positive".
+        "contextWindowCompression": {"slidingWindow": {}},
+        # Ask for resumption handles; models that issue them let a reconnect
+        # keep the session context.
+        "sessionResumption": (
+            {"handle": resumption_handle} if resumption_handle else {}
+        ),
+    }
+    instruction = (system_prompt or "").strip()
+    if instruction:
+        setup["systemInstruction"] = {"parts": [{"text": instruction}]}
+    return setup
+
+
 class GeminiClient(QObject):
     # UI-facing signals (emitted from the asyncio thread; Qt cross-thread safe).
     # status: (session_id, kind, message)  — kind is one of KIND_* above,
@@ -128,6 +205,13 @@ class GeminiClient(QObject):
         # P-6: cumulative count of audio chunks dropped due to network
         # backpressure for this session. Reset on start().
         self._total_dropped = 0
+        # Latest resumable handle from sessionResumptionUpdate. Reset on
+        # start(); reused by automatic reconnects within one session.
+        self._resume_handle: Optional[str] = None
+        # Set when the server sends goAway for the current connection.
+        self._go_away = False
+        # monotonic() of the last realtimeInput sent (audio or keepalive).
+        self._last_input_sent = 0.0
 
     def configure(
         self,
@@ -176,6 +260,8 @@ class GeminiClient(QObject):
             self._consecutive_setup_failures = 0
             self._total_dropped = 0
             self._last_connection_duration = 0.0
+            self._resume_handle = None
+            self._go_away = False
             self._stop_event.clear()
             self._running = True
             self._thread = threading.Thread(
@@ -226,16 +312,7 @@ class GeminiClient(QObject):
         """Thread-safe: called from audio capture callback thread."""
         if not pcm16_bytes:
             return
-        b64 = base64.b64encode(pcm16_bytes).decode("ascii")
-        msg = {
-            "realtimeInput": {
-                "audio": {
-                    "data": b64,
-                    "mimeType": "audio/pcm;rate=16000",
-                }
-            }
-        }
-        text = json.dumps(msg)
+        text = build_audio_message(pcm16_bytes)
         drop_warn = False
         emit_stats = False
         should_send = False
@@ -260,6 +337,7 @@ class GeminiClient(QObject):
                 emit_stats = True
             else:
                 self._pending_sends += 1
+                self._last_input_sent = time.monotonic()
                 should_send = True
 
         if drop_warn:
@@ -295,6 +373,10 @@ class GeminiClient(QObject):
         except CancelledError:
             return
         except Exception:
+            return
+        if isinstance(exc, websockets.ConnectionClosed):
+            # The receive loop reports the close and reconnects (e.g. a
+            # goAway rotation); a per-chunk error here would only flash red.
             return
         if exc is not None and self._is_active(session_id):
             self.status.emit(
@@ -351,6 +433,16 @@ class GeminiClient(QObject):
 
                 if not getattr(self, "_reconnect_ok", False):
                     break  # non-reconnectable error (e.g. bad API key)
+
+                if (
+                    self._go_away
+                    and self._last_connection_duration >= RECONNECT_STABLE_SEC
+                ):
+                    # Planned connection rotation announced by the server:
+                    # reopen at once (with the resumption handle, if any).
+                    # A goAway right after setup falls through to backoff.
+                    reconnect_delay = 1.0
+                    continue
 
                 # Reset only after a stable connection. A socket that finishes
                 # setup and immediately closes must continue backing off.
@@ -414,7 +506,10 @@ class GeminiClient(QObject):
         self._last_error = ""
         self._reconnect_ok = True
         self._last_connection_duration = 0.0
+        self._go_away = False
+        used_handle = self._resume_handle
         connected_at: Optional[float] = None
+        keepalive_task: Optional[asyncio.Task] = None
         connect_kwargs = {
             "max_size": 2 ** 22,
             "open_timeout": SETUP_TIMEOUT_SEC,
@@ -475,14 +570,29 @@ class GeminiClient(QObject):
                 self.connected.emit(session_id)
                 self._was_connected = True
                 connected_at = time.monotonic()
+                self._last_input_sent = connected_at
+                keepalive_task = asyncio.create_task(
+                    self._keepalive(session_id, ws)
+                )
 
                 async for raw in ws:
                     await self._handle_message(session_id, raw)
                     if not self._is_active(session_id):
                         break
+                    if self._go_away:
+                        # Leaving the context closes this socket; _run_loop
+                        # then opens a replacement immediately.
+                        break
         except websockets.ConnectionClosed as e:
             code, reason = _close_details(e)
-            self._reconnect_ok = _is_reconnectable_close_code(code)
+            duration = (
+                time.monotonic() - connected_at
+                if connected_at is not None
+                else None
+            )
+            self._reconnect_ok = _should_reconnect_after_close(
+                code, self._go_away, duration
+            )
             if self._reconnect_ok:
                 self._last_error = ""
             else:
@@ -510,10 +620,24 @@ class GeminiClient(QObject):
             self._last_error = str(e)
             self._reconnect_ok = False
         finally:
+            if keepalive_task is not None:
+                keepalive_task.cancel()
+                await asyncio.gather(keepalive_task, return_exceptions=True)
             if connected_at is not None:
                 self._last_connection_duration = max(
                     0.0, time.monotonic() - connected_at
                 )
+            if (
+                used_handle
+                and connected_at is None
+                and not self._reconnect_ok
+                and self._is_active(session_id)
+            ):
+                # Resuming with an expired / rejected handle must not end the
+                # session: drop the handle and retry once as a new session.
+                self._resume_handle = None
+                self._reconnect_ok = True
+                self._last_error = ""
             with self._state_lock:
                 if self._session_id == session_id:
                     self._ws = None
@@ -521,26 +645,27 @@ class GeminiClient(QObject):
                     self._pending_sends = 0
 
     async def _send_setup(self) -> None:
-        setup: dict = {
-            "model": self._model,
-            "generationConfig": {
-                "responseModalities": ["AUDIO"],
-                "translationConfig": {
-                    "targetLanguageCode": self._target_lang,
-                    "echoTargetLanguage": self._echo,
-                },
-            },
-            "inputAudioTranscription": {},
-            "outputAudioTranscription": {},
-            "contextWindowCompression": {
-                "triggerTokens": "0",
-                "slidingWindow": {"targetTokens": "0"},
-            },
-        }
-        instruction = self._system_prompt.strip()
-        if instruction:
-            setup["systemInstruction"] = {"parts": [{"text": instruction}]}
+        setup = build_setup(
+            self._model,
+            self._target_lang,
+            self._echo,
+            self._system_prompt,
+            self._resume_handle,
+        )
         await self._send_json({"setup": setup})
+
+    async def _keepalive(self, session_id: int, ws) -> None:
+        """Send 100 ms of silence whenever no input was sent for a while."""
+        message = build_audio_message(KEEPALIVE_SILENCE)
+        while self._is_active(session_id):
+            await asyncio.sleep(1.0)
+            if time.monotonic() - self._last_input_sent < KEEPALIVE_IDLE_SEC:
+                continue
+            self._last_input_sent = time.monotonic()
+            try:
+                await ws.send(message)
+            except websockets.ConnectionClosed:
+                return
 
     async def _wait_for_setup_complete(self, session_id: int) -> None:
         while True:
@@ -578,6 +703,19 @@ class GeminiClient(QObject):
                 session_id, KIND_ERROR, tr("status.gemini_error", msg=message)
             )
             raise RuntimeError(message)
+        go_away = root.get("goAway")
+        if isinstance(go_away, dict):
+            # The server will end this connection soon (lifetime limit).
+            # _main closes it and _run_loop reconnects immediately.
+            self._go_away = True
+            self.status.emit(session_id, KIND_CONNECTING, tr("status.go_away"))
+            return
+        resumption = root.get("sessionResumptionUpdate")
+        if isinstance(resumption, dict):
+            handle = resumption.get("newHandle")
+            if resumption.get("resumable") and isinstance(handle, str) and handle:
+                self._resume_handle = handle
+            return
         content = root.get("serverContent")
         if not isinstance(content, dict):
             return

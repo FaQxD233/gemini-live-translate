@@ -7,11 +7,72 @@ from websockets.exceptions import ConnectionClosedError
 from websockets.frames import Close
 
 from gemini_client import (
+    LONG_LIVED_CONNECTION_SEC,
     GeminiClient,
     _close_details,
     _is_reconnectable_close_code,
+    _should_reconnect_after_close,
     _should_reset_reconnect_backoff,
+    build_setup,
 )
+
+
+class SetupPayloadTests(unittest.TestCase):
+    def test_compression_uses_server_defaults(self):
+        # Explicit "0" values are rejected with close 1007
+        # "context_window_compression.trigger_tokens must be positive".
+        setup = build_setup("models/m", "zh-CN", False)
+        self.assertEqual(
+            setup["contextWindowCompression"], {"slidingWindow": {}}
+        )
+
+    def test_translation_config_and_prompt(self):
+        setup = build_setup("models/m", "ja", True, "  be formal  ")
+        self.assertEqual(setup["model"], "models/m")
+        self.assertEqual(
+            setup["generationConfig"]["translationConfig"],
+            {"targetLanguageCode": "ja", "echoTargetLanguage": True},
+        )
+        self.assertEqual(
+            setup["systemInstruction"], {"parts": [{"text": "be formal"}]}
+        )
+        self.assertNotIn("systemInstruction", build_setup("m", "ja", False))
+
+    def test_session_resumption_handle(self):
+        self.assertEqual(build_setup("m", "en", False)["sessionResumption"], {})
+        self.assertEqual(
+            build_setup("m", "en", False, resumption_handle="h1")[
+                "sessionResumption"
+            ],
+            {"handle": "h1"},
+        )
+
+
+class ServerLifecycleMessageTests(unittest.TestCase):
+    def test_go_away_marks_connection_for_rotation(self):
+        client = GeminiClient()
+        statuses = []
+        client.status.connect(lambda sid, kind, msg: statuses.append(kind))
+        asyncio.run(client._handle_root(7, {"goAway": {"timeLeft": "50s"}}))
+        self.assertTrue(client._go_away)
+        self.assertEqual(statuses, ["connecting"])
+
+    def test_resumption_update_stores_only_resumable_handles(self):
+        client = GeminiClient()
+        asyncio.run(
+            client._handle_root(
+                7,
+                {"sessionResumptionUpdate": {"newHandle": "h1", "resumable": True}},
+            )
+        )
+        self.assertEqual(client._resume_handle, "h1")
+        asyncio.run(
+            client._handle_root(
+                7,
+                {"sessionResumptionUpdate": {"newHandle": "", "resumable": False}},
+            )
+        )
+        self.assertEqual(client._resume_handle, "h1")
 
 
 class GeminiLifecycleTests(unittest.TestCase):
@@ -83,6 +144,18 @@ class ReconnectCloseCodeTests(unittest.TestCase):
         for code in (1002, 1003, 1007, 1008, 1009, 4001, 4401):
             with self.subTest(code=code):
                 self.assertFalse(_is_reconnectable_close_code(code))
+
+    def test_close_after_go_away_or_long_session_is_retried(self):
+        # 1008 before setup (e.g. bad API key) still stops.
+        self.assertFalse(_should_reconnect_after_close(1008, False, None))
+        self.assertFalse(_should_reconnect_after_close(1007, False, 5.0))
+        self.assertTrue(_should_reconnect_after_close(1008, True, 5.0))
+        self.assertTrue(
+            _should_reconnect_after_close(
+                1008, False, LONG_LIVED_CONNECTION_SEC
+            )
+        )
+        self.assertTrue(_should_reconnect_after_close(1011, False, None))
 
     def test_backoff_resets_only_after_a_stable_connection(self):
         self.assertFalse(_should_reset_reconnect_backoff(False, 60.0))
